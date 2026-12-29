@@ -21,6 +21,21 @@ https://github-release-atom.devil233.workers.dev/?repo=Scighost/Starward&repo=�
 - 加 `&pre=1` 可临时查看包含预发布的版本（对照用）
 - 源码仓库：<https://github.com/devil233-ui/github-release-atom>
 
+### 其他路由（兼容 RSSHub 路径）
+
+1. **用户 / 组织最新创建的仓库**（支持尾随 `/feed` 和多 `?user=` 合并）：
+   ```
+   https://github-release-atom.devil233.workers.dev/github/repos/<owner>
+   https://github-release-atom.devil233.workers.dev/github/repos/<owner>/feed
+   https://github-release-atom.devil233.workers.dev/?user=<owner>&user=<owner2>
+   ```
+2. **GitHub Topic 下的仓库**（支持 `&sort=updated|created|stars`，默认 `updated`）：
+   ```
+   https://github-release-atom.devil233.workers.dev/github/topics/<topic>
+   https://github-release-atom.devil233.workers.dev/?topic=<topic>&sort=updated
+   ```
+   可选参数：`per=<n>` 每项最多返回条数（默认 20，最大 50）。
+
 ## 为什么需要它
 
 GitHub 官方的 `releases.atom` 源**没有** `prerelease` 标记字段，阅读器无法靠它筛掉预发布。

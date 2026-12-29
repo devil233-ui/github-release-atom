@@ -3,7 +3,7 @@
  * 用真实的 GitHub 官方 releases.atom 片段，确保不捏造结构。
  * 运行：node test/local.test.js
  */
-import { parseOfficialAtom, tagFromEntry, unescapeXml, buildAtom } from '../src/worker.js';
+import { parseOfficialAtom, tagFromEntry, unescapeXml, buildAtom, buildRepoEntry } from '../src/worker.js';
 
 // 模拟一段官方 releases.atom（结构与 GitHub 完全一致，但去掉了长正文）
 const officialSample = `<?xml version="1.0" encoding="UTF-8"?>
@@ -88,5 +88,49 @@ const contentM = /<content type="html">([\s\S]*?)<\/content>/.exec(atom);
 assert('content type 为 html', atom.includes('<content type="html">'));
 assert('包含图片 img 标记', contentM && contentM[1].includes('&lt;img'));
 assert('包含链接 a 标记', contentM && contentM[1].includes('a href'));
+
+console.log('■ buildRepoEntry（repos / topics）');
+const repoSample = {
+  id: 987654,
+  name: 'plugin-demo',
+  full_name: 'KarinJS/plugin-demo',
+  html_url: 'https://github.com/KarinJS/plugin-demo',
+  description: '示例仓库 <test> & "quote"',
+  language: 'TypeScript',
+  stargazers_count: 42,
+  forks_count: 7,
+  topics: ['karin', 'plugin'],
+  homepage: 'https://example.com/demo',
+  owner: { login: 'KarinJS' },
+  created_at: '2026-08-01T10:00:00Z',
+  updated_at: '2026-12-20T12:30:00Z',
+};
+const repoEntry = buildRepoEntry(repoSample, 'repos');
+assert('repos 模式 id 正确', repoEntry.id === 'tag:github.com,2008:Repo/987654');
+assert('repos 模式使用 created_at', repoEntry.updated === '2026-08-01T10:00:00Z');
+assert('repos 模式 title/author 正确', repoEntry.title === 'KarinJS/plugin-demo' && repoEntry.author === 'KarinJS');
+assert('contentHtml 已做 XML 转义', repoEntry.contentHtml.includes('&lt;p&gt;') && !repoEntry.contentHtml.includes('<p>'));
+assert('简介中的特殊字符双重转义安全', repoEntry.contentHtml.includes('&amp;lt;test&amp;gt;'));
+assert('包含 topics 与 homepage', repoEntry.contentHtml.includes('karin') && repoEntry.contentHtml.includes('https://example.com/demo'));
+
+const topicEntry = buildRepoEntry(repoSample, 'topics');
+assert('topics 模式使用 updated_at', topicEntry.updated === '2026-12-20T12:30:00Z');
+
+const minimalRepoEntry = buildRepoEntry({
+  id: 1,
+  name: 'bare',
+  full_name: 'u/bare',
+  html_url: 'https://github.com/u/bare',
+  description: null,
+  owner: { login: 'u' },
+  created_at: '2026-01-01T00:00:00Z',
+  updated_at: '2026-01-02T00:00:00Z',
+  homepage: 'javascript:alert(1)',
+}, 'repos');
+assert('缺失简介回退暂无简介', minimalRepoEntry.contentHtml.includes('暂无简介'));
+assert('忽略非 http(s) homepage', !minimalRepoEntry.contentHtml.includes('javascript:'));
+
+const repoAtom = buildAtom("KarinJS's GitHub repositories", 'tag:t/repos', 'https://x/github/repos/KarinJS', [repoEntry]);
+assert('repo Atom 含 entry 与 escaped content', repoAtom.includes('<content type="html">&lt;p&gt;'));
 
 console.log('\n通过断言数：' + passed);

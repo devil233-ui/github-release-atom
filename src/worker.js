@@ -11,9 +11,11 @@
  *    用 tag 名把两者对应上，过滤掉预发布。
  *
  * 用法：
- *   /?repo=owner/repo
+ *   /?repo=owner/repo              仓库 Releases（默认过滤 prerelease/draft）
  *   /?repo=a/b&repo=c/d            多仓库合成一个 feed
- * 可选：pre=1 同时包含 prerelease（对照用）；per=<n> 每仓最多条数（默认20，最大50）
+ *   /github/repos/<owner>          用户/组织最新创建的仓库（也支持 /?user=<owner>，兼容尾随 /feed）
+ *   /github/topics/<topic>         Topic 下仓库（也支持 /?topic=<topic>&sort=updated|created|stars）
+ * 可选：pre=1 同时包含 prerelease（对照用）；per=<n> 每仓/每用户/每 Topic 最多条数（默认20，最大50）
  */
 
 const GITHUB_API = 'https://api.github.com';
@@ -129,6 +131,87 @@ async function fetchPrereleaseMap(repo, token) {
   return ret;
 }
 
+function buildRepoEntry(r, mode) {
+  const isTopic = mode === 'topics';
+  const desc = r.description ? esc(r.description) : '暂无简介';
+  const parts = [`<p>${desc}</p>`];
+  const meta = [];
+  if (r.language) meta.push(`语言：${esc(r.language)}`);
+  meta.push(`⭐ ${Number(r.stargazers_count || 0)}`);
+  meta.push(`🍴 ${Number(r.forks_count || 0)}`);
+  if (r.archived) meta.push('已归档');
+  parts.push(`<p>${meta.join(' · ')}</p>`);
+  if (Array.isArray(r.topics) && r.topics.length > 0) {
+    parts.push(`<p>Topics：${r.topics.map((t) => `<code>${esc(t)}</code>`).join(' ')}</p>`);
+  }
+  if (r.homepage) {
+    const safeHome = String(r.homepage).trim();
+    if (/^https?:\/\//i.test(safeHome)) {
+      parts.push(`<p>主页：<a href="${esc(safeHome)}">${esc(safeHome)}</a></p>`);
+    }
+  }
+  const timeInfo = [];
+  if (r.created_at) timeInfo.push(`创建：${esc(rfc3339(r.created_at))}`);
+  if (r.updated_at) timeInfo.push(`更新：${esc(rfc3339(r.updated_at))}`);
+  if (timeInfo.length > 0) {
+    parts.push(`<p><small>${timeInfo.join(' · ')}</small></p>`);
+  }
+  const html = parts.join('\n');
+  return {
+    id: `tag:github.com,2008:Repo/${r.id}`,
+    title: r.full_name || r.name || '',
+    updated: isTopic ? (r.updated_at || r.pushed_at || r.created_at) : (r.created_at || r.updated_at),
+    link: r.html_url || '',
+    author: r.owner?.login || '',
+    // buildAtom 会把 contentHtml 原样放进 <content type="html">...</content>，
+    // 因此这里必须做一次 XML 转义。
+    contentHtml: esc(html),
+  };
+}
+
+function githubApiHeaders(token) {
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'github-release-atom-worker',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
+}
+
+/** 拉取用户或组织的仓库列表（按创建时间倒序） */
+async function fetchUserRepos(owner, per, token) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000);
+  try {
+    const apiUrl = `${GITHUB_API}/users/${encodeURIComponent(owner)}/repos?sort=created&direction=desc&per_page=${per}`;
+    const resp = await fetch(apiUrl, { headers: githubApiHeaders(token), signal: ctrl.signal });
+    if (!resp.ok) throw new Error(`GitHub API ${resp.status} (user:${owner})`);
+    const batch = await resp.json();
+    return Array.isArray(batch) ? batch : [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 拉取指定 Topic 下的仓库列表 */
+async function fetchTopicRepos(topic, per, sort, token) {
+  const allowedSorts = ['updated', 'created', 'stars'];
+  const finalSort = allowedSorts.includes(sort) ? sort : 'updated';
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000);
+  try {
+    const q = encodeURIComponent(`topic:${topic}`);
+    const apiUrl = `${GITHUB_API}/search/repositories?q=${q}&sort=${finalSort}&order=desc&per_page=${per}`;
+    const resp = await fetch(apiUrl, { headers: githubApiHeaders(token), signal: ctrl.signal });
+    if (!resp.ok) throw new Error(`GitHub API ${resp.status} (topic:${topic})`);
+    const data = await resp.json();
+    return Array.isArray(data?.items) ? data.items : [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function buildAtom(feedTitleTxt, feedId, feedLink, entries) {
   const updated = entries.length ? entries[0].updated : new Date().toISOString();
   const body = entries
@@ -158,17 +241,34 @@ ${body}
 
 async function handleRequest(request, env) {
   const url = new URL(request.url);
+  const path = url.pathname.replace(/\/+$/, '');
   const repos = url.searchParams.getAll('repo');
+  const queryUsers = url.searchParams.getAll('user');
+  const queryTopic = (url.searchParams.get('topic') || '').trim();
+  const sortParam = (url.searchParams.get('sort') || 'updated').trim().toLowerCase();
   const includePre = url.searchParams.get('pre') === '1';
   const perRaw = parseInt(url.searchParams.get('per') || '', 10);
   const per = Number.isFinite(perRaw) ? Math.min(Math.max(perRaw, 1), MAX_PER) : DEFAULT_PER;
   const token = env?.GITHUB_TOKEN;
 
-  if (repos.length === 0) {
+  const userPathMatch = /^\/github\/repos\/([^/]+)(?:\/feed)?$/i.exec(path);
+  const topicPathMatch = /^\/github\/topics\/([^/]+)(?:\/feed)?$/i.exec(path);
+
+  const owners = [];
+  if (userPathMatch) owners.push(decodeURIComponent(userPathMatch[1]));
+  for (const u of queryUsers) {
+    const trimmed = u.trim();
+    if (trimmed && !owners.includes(trimmed)) owners.push(trimmed);
+  }
+  const topic = topicPathMatch ? decodeURIComponent(topicPathMatch[1]) : queryTopic;
+
+  if (owners.length === 0 && !topic && repos.length === 0) {
     return new Response(
-      'github-release-atom worker 运行中。\n\n订阅请在 URL 上用 ?repo=owner/repo 指定仓库，例如：\n' +
-        '  /?repo=Scighost/Starward\n' +
-        '多仓库用多个 &repo= 叠加。加 pre=1 可临时包含 prerelease 用于对照。\n',
+      'github-release-atom worker 运行中。\n\n可用路由：\n' +
+        '  /?repo=Scighost/Starward                 仓库 Releases（默认过滤 prerelease/draft，加 pre=1 包含预发布）\n' +
+        '  /github/repos/<owner>                    用户/组织最新创建的仓库（也支持 /?user=<owner>，兼容尾随 /feed）\n' +
+        '  /github/topics/<topic>                   Topic 下仓库（也支持 /?topic=<topic>&sort=updated|created|stars）\n' +
+        '可选参数：per=<n> 每项最多条数（默认20，最大50）\n',
       { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8' } },
     );
   }
@@ -182,38 +282,58 @@ async function handleRequest(request, env) {
       headers: {
         'Content-Type': 'application/atom+xml; charset=utf-8',
         'Cache-Control': `public, max-age=${CACHE_TTL_SEC}`,
-        'X-GHR-Filter': includePre ? 'all' : 'stable-only',
+        'X-GHR-Filter': owners.length > 0 ? 'repos' : (topic ? 'topics' : (includePre ? 'all' : 'stable-only')),
       },
     });
   }
 
   let feed;
   try {
-    const merged = [];
-    for (const repo of repos) {
-      const [atomXml, preMap] = await Promise.all([
-        fetchOfficialAtom(repo, token),
-        fetchPrereleaseMap(repo, token),
-      ]);
-      let entries = parseOfficialAtom(atomXml);
-      if (!includePre) {
-        entries = entries.filter((e) => {
-          const st = preMap.get(tagFromEntry(e));
-          // tag 不在 REST 映射里 = 纯 tag 无 release（如 0.18.1）→ 丢弃；
-          // 有 release 但标记为 prerelease/draft → 丢弃。
-          if (!st) return false;
-          return !st.prerelease && !st.draft;
-        });
-      }
-      merged.push(...entries.slice(0, per));
-    }
-    // 多仓库按 updated 汇总排序
-    merged.sort((a, b) => new Date(b.updated) - new Date(a.updated));
-    const cap = per * Math.max(repos.length, 1);
-    const feedTitle = `${repos.join(', ')} — Releases${includePre ? '' : ' (stable)'}`;
-    const feedId = `tag:github.com,2008:releases/${repos.join('+')}/${includePre ? 'all' : 'stable'}`;
     const feedLink = url.origin + url.pathname + url.search;
-    feed = buildAtom(feedTitle, feedId, feedLink, merged.slice(0, cap));
+    if (owners.length > 0) {
+      const merged = [];
+      for (const owner of owners) {
+        const list = await fetchUserRepos(owner, per, token);
+        merged.push(...list.map((r) => buildRepoEntry(r, 'repos')));
+      }
+      merged.sort((a, b) => new Date(b.updated) - new Date(a.updated));
+      const cap = per * Math.max(owners.length, 1);
+      const feedTitle = `${owners.join(', ')}'s GitHub repositories`;
+      const feedId = `tag:github.com,2008:user-repos/${owners.join('+')}`;
+      feed = buildAtom(feedTitle, feedId, feedLink, merged.slice(0, cap));
+    } else if (topic) {
+      const finalSort = ['updated', 'created', 'stars'].includes(sortParam) ? sortParam : 'updated';
+      const list = await fetchTopicRepos(topic, per, finalSort, token);
+      const entries = list.map((r) => buildRepoEntry(r, 'topics'));
+      const feedTitle = `${topic} · GitHub Topics`;
+      const feedId = `tag:github.com,2008:topic-repos/${topic}/${finalSort}`;
+      feed = buildAtom(feedTitle, feedId, feedLink, entries.slice(0, per));
+    } else {
+      const merged = [];
+      for (const repo of repos) {
+        const [atomXml, preMap] = await Promise.all([
+          fetchOfficialAtom(repo, token),
+          fetchPrereleaseMap(repo, token),
+        ]);
+        let entries = parseOfficialAtom(atomXml);
+        if (!includePre) {
+          entries = entries.filter((e) => {
+            const st = preMap.get(tagFromEntry(e));
+            // tag 不在 REST 映射里 = 纯 tag 无 release（如 0.18.1）→ 丢弃；
+            // 有 release 但标记为 prerelease/draft → 丢弃。
+            if (!st) return false;
+            return !st.prerelease && !st.draft;
+          });
+        }
+        merged.push(...entries.slice(0, per));
+      }
+      // 多仓库按 updated 汇总排序
+      merged.sort((a, b) => new Date(b.updated) - new Date(a.updated));
+      const cap = per * Math.max(repos.length, 1);
+      const feedTitle = `${repos.join(', ')} — Releases${includePre ? '' : ' (stable)'}`;
+      const feedId = `tag:github.com,2008:releases/${repos.join('+')}/${includePre ? 'all' : 'stable'}`;
+      feed = buildAtom(feedTitle, feedId, feedLink, merged.slice(0, cap));
+    }
   } catch (e) {
     return new Response(`生成失败：${esc(e.message)}`, {
       status: 502,
@@ -254,4 +374,4 @@ export default {
 };
 
 // 供本地单元测试复用内部纯函数。
-export { esc, rfc3339, buildAtom, parseOfficialAtom, tagFromEntry, unescapeXml };
+export { esc, rfc3339, buildAtom, buildRepoEntry, parseOfficialAtom, tagFromEntry, unescapeXml };
